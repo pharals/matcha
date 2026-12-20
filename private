@@ -68,7 +68,7 @@ local CFG = {
 
     latency = 0.0,            -- seconds, input-to-hit. Dial in by hand.
 
-    rescan = 2.0,             -- seconds between workspace rescans
+    rescan = 1.0,             -- seconds between full workspace rescans
     scan_depth = 6,
     max_parts = 1500,
     exclude_characters = true,  -- player avatars move; they are not notes
@@ -344,13 +344,20 @@ function TRACK.step(t, cam_pos)
     local movers = {}
     local min_speed = CFG.min_speed
 
-    -- One pcall around the whole sweep rather than two per part: at a few
-    -- hundred parts and a high frame rate, per-part pcalls cost more than
-    -- the work. A destroyed instance aborts the sweep and triggers a
-    -- rescan, which is the only way the read can fail here.
-    local ok = pcall(function()
-        for i = 1, #parts do
-            local rec = parts[i]
+    -- A note is destroyed the moment it lands, so during a song reads fail
+    -- constantly. One pcall around the entire sweep meant the first dead
+    -- part ended that sweep - most sweeps never finished, and each abort
+    -- also forced a full workspace rescan. That was both the missed notes
+    -- and the lag. The sweep now resumes past a dead part and drops it.
+    local n = #parts
+    local i = 1
+    local bad = nil
+    local aborts = 0
+
+    local function run(from)
+        for j = from, n do
+            TRACK.cursor = j
+            local rec = parts[j]
             local pos = rec.inst.Position
             local key = rec.key
             local was = prev[key]
@@ -398,12 +405,27 @@ function TRACK.step(t, cam_pos)
                 end
             end
         end
-    end)
+        TRACK.cursor = n + 1
+    end
 
-    if not ok then
-        TRACK.last_scan = -1e9
-        gate("stale", "a tracked part went away mid-sweep - rescanning")
-        return TRACK.live
+    while i <= n do
+        if pcall(run, i) then break end
+        local at = TRACK.cursor or i
+        bad = bad or {}
+        bad[at] = true
+        aborts = aborts + 1
+        i = at + 1
+        if aborts > 200 then break end
+    end
+
+    -- Drop the dead entries rather than rescanning the whole map for them.
+    if bad then
+        local keep = {}
+        for j = 1, n do
+            if not bad[j] then keep[#keep + 1] = parts[j] end
+        end
+        TRACK.parts = keep
+        TRACK.reaped = (TRACK.reaped or 0) + aborts
     end
 
     TRACK.prev = fresh
@@ -798,6 +820,8 @@ local function sync_from_ui()
     if type(v) == "number" then CFG.sweep_hz = v end
     v = UI.GetValue("ssa_narrow")
     if type(v) == "boolean" then CFG.narrow = v end
+    v = UI.GetValue("ssa_maxparts")
+    if type(v) == "number" then CFG.max_parts = v end
 
     local pr = prof()
     local p = pr.key
@@ -857,7 +881,8 @@ local function build_tab(tab)
     main:Tip("Stops the cursor fighting you when you take over")
 
     local st = tab:Section("Status", "Left")
-    st:Text(string.format("parts tracked   %d", STATUS.parts))
+    st:Text(string.format("parts tracked   %d%s", STATUS.parts,
+        TRACK.truncated and "  (CAP HIT)" or ""))
     st:Text(string.format("approaching     %d", STATUS.live))
     st:Text(string.format("next arrival    %s",
         STATUS.eta >= 0 and string.format("%.0f ms", STATUS.eta * 1000) or "none"))
@@ -893,6 +918,8 @@ local function build_tab(tab)
         CFG.max_dist, "%.0f")
     det:SliderFloat("ssa_maxeta", "Max lookahead (s)", 0.5, 15,
         CFG.max_eta, "%.1f")
+    det:SliderInt("ssa_maxparts", "Part cap", 200, 6000, math.floor(CFG.max_parts))
+    det:Tip("Raise it if Status shows CAP HIT")
     det:SliderFloat("ssa_hitdist", "Hit distance (studs)", -20, 60,
         CFG.hit_dist, "%.1f")
     det:Tip("Distance from the camera at which a note counts as landed")
@@ -941,7 +968,14 @@ local function step(dt)
         return
     end
 
-    if t - TRACK.last_scan > CFG.rescan then
+    -- A note lives for a second or two: it spawns, flies, and is destroyed.
+    -- Rescanning every two seconds meant most notes were never in the list
+    -- long enough to be seen at all. Once narrowed, a rescan is a single
+    -- GetChildren on one container, so it runs every sweep and a new note
+    -- is picked up within a frame of spawning.
+    local due = CFG.rescan
+    if TRACK.focus then due = 0 end
+    if t - TRACK.last_scan >= due then
         TRACK.last_scan = t
         TRACK.scan(t)
     end
