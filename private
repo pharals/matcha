@@ -206,9 +206,13 @@ local function gauss(a, salt, sigma)
 end
 
 local LOG_SEEN = {}
+local DUMP = nil      -- when set, log() also appends here
+
 local function log(fmt, ...)
     local ok, msg = pcall(string.format, fmt, ...)
-    print("[ss-autoplay] " .. (ok and msg or tostring(fmt)))
+    msg = ok and msg or tostring(fmt)
+    print("[ss-autoplay] " .. msg)
+    if DUMP then DUMP[#DUMP + 1] = msg end
 end
 
 -- one line per gated feature, never repeated
@@ -903,10 +907,10 @@ local function build_tab(tab)
         TRACK.votes = {}
         log("rescan queued, focus cleared")
     end)
-    st:Button("Dump diagnostics to console", function()
-        pcall(SSA.debug, 15)
+    st:Button("Dump diagnostics to file", function()
+        pcall(SSA.dump_to_file)
     end)
-    st:Tip("Run this during a song and send the output")
+    st:Tip("Writes ss_autoplay_debug.txt to the Matcha workspace folder")
 
     local det = tab:Section("Detection", "Right")
     det:Text("A note is any part flying at the camera.")
@@ -949,6 +953,8 @@ end
 
 local running = true
 local conn = nil
+local started_at = nil
+local auto_dumped = false
 
 local function step(dt)
     if not running then return end
@@ -1015,6 +1021,19 @@ local function step(dt)
         if ok then focused = a and true or false end
     end
     STATUS.focus = focused
+
+    -- Fire one report automatically a few seconds after autoplay is first
+    -- switched on. Nobody should have to click a button mid-song to find
+    -- out why a tool is not working.
+    if CFG.enabled then
+        if not started_at then started_at = t end
+        if not auto_dumped and (t - started_at) > 8.0 then
+            auto_dumped = true
+            pcall(SSA.dump_to_file)
+        end
+    else
+        started_at = nil
+    end
 
     if not CFG.enabled then return end
     if CFG.require_focus and not focused then return end
@@ -1085,6 +1104,26 @@ end
 -- Everything the guessing has been standing in for. Run it during a song
 -- and paste the output: it names the objects that are actually moving, so
 -- the notes can be matched by name instead of inferred from physics.
+-- Writes the same report to Matcha's workspace folder, so it can be read
+-- off disk instead of copied out of the console.
+function SSA.dump_to_file(name)
+    name = name or "ss_autoplay_debug.txt"
+    DUMP = {}
+    local okRun = pcall(SSA.debug, 25)
+    local lines = DUMP
+    DUMP = nil
+    if not okRun then return false end
+    if type(writefile) ~= "function" then
+        log("no writefile - the report above is console only")
+        return false
+    end
+    local okW = pcall(writefile, name, table.concat(lines, "\n"))
+    if okW then
+        log("report written to the Matcha workspace folder as %s", name)
+    end
+    return okW
+end
+
 function SSA.debug(n)
     n = tonumber(n) or 15
     local name, ver = "?", "?"
