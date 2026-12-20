@@ -1,0 +1,819 @@
+--!nocheck
+-- ss_autoplay.lua - Sound Space autoplay for Matcha.
+--
+--   loadstring(game:HttpGet("<raw url>"))()
+--   loadstring(httpget("<raw url>"))()        -- if HttpGet is unavailable
+--
+-- Matcha is an external LuaVM that emulates the Roblox API rather than
+-- hooking it, so this is written against the Matcha docs, not against
+-- executor conventions. Three consequences shape the whole file:
+--
+--   * No Instance.new(). There is no self-drawn GUI; UI.AddTab is the menu.
+--   * loadstring drops top-level return values, so the API goes on _G.SSA.
+--   * WorldToScreen and mousemoveabs share one coordinate space (viewport
+--     pixels, top-left origin), so a projected note feeds the mouse directly
+--     with no calibration and no GUI inset correction.
+--
+-- PROVENANCE
+--   Sound Space's own internals were not supplied - no dump, no symbols - so
+--   nothing about its note layout is hardcoded. Notes are identified by
+--   their motion: any BasePart whose distance to the camera is closing fast
+--   enough, within a plausible time-to-arrival, is a note. That is derived
+--   per frame from positions the engine reports, not assumed from a schema.
+--
+--   Tiers:  [doc]      - documented in the Matcha docs, relied on as fact
+--           [derived]  - measured at runtime from engine-reported values
+--           [tunable]  - a threshold with no correct value, exposed as a slider
+
+if _G.SSA and _G.SSA.unload then pcall(_G.SSA.unload) end
+
+-- ===========================================================================
+-- 1. environment
+-- ===========================================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+local HAS_UI = (type(UI) == "table" and type(UI.AddTab) == "function")
+local HAS_MOVE_ABS = (type(mousemoveabs) == "function")
+local HAS_MOVE_REL = (type(mousemoverel) == "function")
+local HAS_W2S = (type(WorldToScreen) == "function")
+local HAS_ACTIVE = (type(isrbxactive) == "function")
+local HAS_NOTIFY = (type(notify) == "function")
+
+local function now()
+    if type(tick) == "function" then return tick() end
+    return os.clock()
+end
+
+-- ===========================================================================
+-- 2. config
+-- ===========================================================================
+
+local CFG = {
+    enabled = false,
+    mode = 2,                 -- 1 legit, 2 semi, 3 blatant
+
+    -- [tunable] A part counts as a note while it is closing on the camera at
+    -- least this fast, sits no further than max_dist, and lands within
+    -- max_eta. Nothing here is a Sound Space constant; they are the window
+    -- the motion classifier looks through.
+    min_speed = 20.0,         -- studs/s of closing speed
+    max_dist = 400.0,         -- studs
+    max_eta = 5.0,            -- seconds
+    hit_dist = 0.0,           -- studs from the camera where a note lands
+
+    latency = 0.0,            -- seconds, input-to-hit. Dial in by hand.
+
+    rescan = 1.0,             -- seconds between workspace rescans
+    scan_depth = 6,
+    max_parts = 2000,
+
+    require_focus = true,     -- do not move the mouse unless Roblox is focused
+}
+
+-- Behaviour profiles. Screen distances are pixels, times are seconds.
+local P = {
+    {
+        key = "legit", label = "Legit",
+        travel_lead = 0.34,   -- starts moving this long before the note lands
+        settle = 0.055,       -- arrives this early, then holds
+        timing_sigma = 0.022,
+        timing_bias = -0.012,
+        pos_sigma = 9.0,      -- px
+        pos_cap = 26.0,
+        tremor_amp = 2.4,     -- px
+        tremor_hz = 1.7,
+        max_speed = 2600,     -- px/s, 0 = unlimited
+        accuracy = 0.965,
+        miss_offset = 95.0,   -- px thrown off on a deliberate miss
+        idle_drift = 3.5,     -- px of wander between notes
+        ease = "human",
+    },
+    {
+        key = "semi", label = "Semi",
+        travel_lead = 0.16,
+        settle = 0.02,
+        timing_sigma = 0.008,
+        timing_bias = -0.004,
+        pos_sigma = 2.6,
+        pos_cap = 8.0,
+        tremor_amp = 0.9,
+        tremor_hz = 2.4,
+        max_speed = 7000,
+        accuracy = 1.0,
+        miss_offset = 0.0,
+        idle_drift = 1.2,
+        ease = "smooth",
+    },
+    {
+        key = "blatant", label = "Blatant",
+        travel_lead = 0.0,
+        settle = 0.0,
+        timing_sigma = 0.0,
+        timing_bias = 0.0,
+        pos_sigma = 0.0,
+        pos_cap = 0.0,
+        tremor_amp = 0.0,
+        tremor_hz = 0.0,
+        max_speed = 0,
+        accuracy = 1.0,
+        miss_offset = 0.0,
+        idle_drift = 0.0,
+        ease = "snap",
+        snap_window = 0.035,
+    },
+}
+
+local function prof()
+    return P[CFG.mode] or P[2]
+end
+
+-- ===========================================================================
+-- 3. util
+-- ===========================================================================
+
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function lerp(a, b, t) return a + (b - a) * t end
+
+local function smoothstep(t)
+    t = clamp(t, 0, 1)
+    return t * t * (3 - 2 * t)
+end
+
+local function smootherstep(t)
+    t = clamp(t, 0, 1)
+    return t * t * t * (t * (t * 6 - 15) + 10)
+end
+
+-- Distance without leaning on Vector3.Magnitude: components only.
+local function dist3(a, b)
+    local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function isfinite(n)
+    return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+-- Deterministic pseudo random in [0,1). Modulus stays at 2^20: Lua numbers
+-- are doubles and a multiply past 2^53 silently drops the low bits the
+-- mixing depends on.
+local HM = 1048576
+local function hash01(a, salt)
+    local x = (math.floor(a) * 12345 + salt * 6789) % HM
+    x = (x * 1103515 + 12345) % HM
+    x = (x * 1103515 + 12345) % HM
+    return x / HM
+end
+
+local function gauss(a, salt, sigma)
+    if sigma <= 0 then return 0 end
+    local u1 = hash01(a, salt) * 0.9998 + 0.0001
+    local u2 = hash01(a, salt + 7919)
+    return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2) * sigma
+end
+
+local LOG_SEEN = {}
+local function log(fmt, ...)
+    local ok, msg = pcall(string.format, fmt, ...)
+    print("[ss-autoplay] " .. (ok and msg or tostring(fmt)))
+end
+
+-- one line per gated feature, never repeated
+local function gate(key, fmt, ...)
+    if LOG_SEEN[key] then return end
+    LOG_SEEN[key] = true
+    log(fmt, ...)
+end
+
+-- ===========================================================================
+-- 4. tracker
+-- ===========================================================================
+-- Sound Space's note objects were not supplied, so nothing here looks for a
+-- name, a path or an attribute. Every BasePart in reach is tracked, and a
+-- note is whatever is flying at the camera.
+
+local TRACK = {
+    parts = {},        -- array of { inst = BasePart, key = address }
+    prev = {},         -- [address] = { d = number, t = number, px,py,pz }
+    live = {},         -- this frame's approaching parts
+    last_scan = -1e9,
+    scanned = 0,
+    truncated = false,
+}
+
+local function part_key(inst)
+    local ok, addr = pcall(function() return inst.Address end)
+    if ok and type(addr) == "number" then return addr end
+    return nil
+end
+
+function TRACK.scan()
+    local parts = {}
+    local visited = 0
+    local truncated = false
+
+    local function walk(inst, depth)
+        if depth > CFG.scan_depth then return end
+        if #parts >= CFG.max_parts then truncated = true return end
+        local children
+        if not pcall(function() children = inst:GetChildren() end) then return end
+        if not children then return end
+        for i = 1, #children do
+            local c = children[i]
+            visited = visited + 1
+            local isPart = false
+            pcall(function() isPart = c:IsA("BasePart") end)
+            if isPart then
+                if #parts < CFG.max_parts then
+                    -- resolve the address once per scan, not once per frame
+                    local k = part_key(c)
+                    if k then parts[#parts + 1] = { inst = c, key = k } end
+                else
+                    truncated = true
+                end
+            end
+            walk(c, depth + 1)
+        end
+    end
+
+    walk(Workspace, 0)
+
+    TRACK.parts = parts
+    TRACK.scanned = visited
+    TRACK.truncated = truncated
+    if truncated then
+        gate("trunc", "workspace scan hit the %d part cap - raise max_parts if notes are being missed",
+            CFG.max_parts)
+    end
+    return #parts
+end
+
+-- Returns the list of approaching parts with their arrival estimates.
+function TRACK.step(t, cam_pos)
+    local live = {}
+    local parts = TRACK.parts
+    local prev = TRACK.prev
+    local fresh = {}
+
+    -- One pcall around the whole sweep rather than two per part: at a few
+    -- thousand parts and a few hundred frames a second, per-part pcalls cost
+    -- more than the work. A destroyed instance aborts the frame and triggers
+    -- a rescan, which is the only way the read can fail here.
+    local ok = pcall(function()
+        for i = 1, #parts do
+            local rec = parts[i]
+            local pos = rec.inst.Position
+            local key = rec.key
+            local d = dist3(pos, cam_pos)
+            local was = prev[key]
+            fresh[key] = { d = d, t = t, px = pos.X, py = pos.Y, pz = pos.Z }
+            if was then
+                local dt = t - was.t
+                if dt > 1e-4 and d < CFG.max_dist then
+                    local closing = (was.d - d) / dt
+                    if closing >= CFG.min_speed then
+                        local eta = (d - CFG.hit_dist) / closing
+                        if eta > 0 and eta < CFG.max_eta then
+                            live[#live + 1] = {
+                                inst = rec.inst,
+                                key = key,
+                                eta = eta,
+                                pos = pos,
+                                vx = (pos.X - was.px) / dt,
+                                vy = (pos.Y - was.py) / dt,
+                                vz = (pos.Z - was.pz) / dt,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    if not ok then
+        TRACK.last_scan = -1e9
+        gate("stale", "a tracked part went away mid-frame - rescanning")
+        return TRACK.live
+    end
+
+    TRACK.prev = fresh
+    TRACK.live = live
+
+    -- A static camera is what makes distance-closing mean "a note is coming".
+    -- If the camera sweeps, the whole room closes at once; say so rather than
+    -- aiming at scenery.
+    if #live > 60 then
+        gate("fooled", "%d parts are closing at once - camera is probably moving, "
+            .. "targeting the nearest arrival anyway", #live)
+    end
+    return live
+end
+
+function TRACK.pick()
+    local best, bestEta = nil, math.huge
+    local live = TRACK.live
+    for i = 1, #live do
+        if live[i].eta < bestEta then
+            best, bestEta = live[i], live[i].eta
+        end
+    end
+    return best
+end
+
+-- ===========================================================================
+-- 5. aim
+-- ===========================================================================
+
+local AIM = {
+    sx = nil, sy = nil,
+    moved = 0,
+    last_key = nil,
+    misses = 0,
+    counted_miss = nil,
+}
+
+local function viewport()
+    local cam = Workspace.CurrentCamera
+    local vp
+    if cam and pcall(function() vp = cam.ViewportSize end) and vp then return vp end
+    return nil
+end
+
+-- Where the note will be when it lands, in viewport pixels.
+-- Projecting the arrival point rather than the current position is the whole
+-- point of prediction: early in its flight a note is nowhere near the pixel
+-- it will land on.
+local function project_arrival(note, lead_t)
+    if not HAS_W2S then return nil end
+    local t = clamp(note.eta - lead_t, 0.0, CFG.max_eta)
+    -- Right at the camera plane the projection degenerates; hold the sample
+    -- a little in front of it.
+    local safe = math.max(t - 0.04, 0.0)
+    local px = note.pos.X + note.vx * safe
+    local py = note.pos.Y + note.vy * safe
+    local pz = note.pos.Z + note.vz * safe
+    local sp, onscreen
+    local ok = pcall(function()
+        sp, onscreen = WorldToScreen(Vector3.new(px, py, pz))
+    end)
+    if ok and onscreen and sp then return sp.X, sp.Y end
+    -- fall back to the note where it is now
+    local ok2 = pcall(function()
+        sp, onscreen = WorldToScreen(note.pos)
+    end)
+    if ok2 and onscreen and sp then return sp.X, sp.Y end
+    return nil
+end
+
+function AIM.current()
+    if AIM.sx and AIM.sy then return AIM.sx, AIM.sy end
+    local vp = viewport()
+    if vp then return vp.X * 0.5, vp.Y * 0.5 end
+    return 0, 0
+end
+
+function AIM.move(sx, sy, dt, pr)
+    local cx, cy = AIM.current()
+    local dx, dy = sx - cx, sy - cy
+
+    if pr.max_speed and pr.max_speed > 0 and dt > 0 then
+        local d = math.sqrt(dx * dx + dy * dy)
+        local cap = pr.max_speed * dt
+        if d > cap and d > 0 then
+            local k = cap / d
+            dx, dy = dx * k, dy * k
+            sx, sy = cx + dx, cy + dy
+        end
+    end
+
+    local vp = viewport()
+    if vp then
+        sx = clamp(sx, 0, vp.X - 1)
+        sy = clamp(sy, 0, vp.Y - 1)
+    end
+    if not isfinite(sx) or not isfinite(sy) then return false end
+
+    if HAS_MOVE_ABS then
+        -- [doc] mousemoveabs takes viewport pixels, top-left origin - the
+        -- same space WorldToScreen returns. No inset, no conversion.
+        local ok = pcall(mousemoveabs, math.floor(sx + 0.5), math.floor(sy + 0.5))
+        if not ok then
+            gate("absfail", "mousemoveabs failed - cursor output is down")
+            return false
+        end
+    elseif HAS_MOVE_REL then
+        local ok = pcall(mousemoverel, math.floor(sx - cx + 0.5), math.floor(sy - cy + 0.5))
+        if not ok then
+            gate("relfail", "mousemoverel failed - cursor output is down")
+            return false
+        end
+    else
+        gate("nomove", "no mousemoveabs or mousemoverel in this build - autoplay idle")
+        return false
+    end
+
+    AIM.sx, AIM.sy = sx, sy
+    AIM.moved = AIM.moved + 1
+    return true
+end
+
+-- ===========================================================================
+-- 6. planner
+-- ===========================================================================
+
+local function ease_for(pr, alpha, travel, remaining)
+    if pr.ease == "snap" then
+        if remaining <= (pr.snap_window or 0.035) then return 1 end
+        return 0
+    end
+    local usable = math.max(travel - pr.settle, 1e-3)
+    local a = clamp((alpha * travel) / usable, 0, 1)
+    if pr.ease == "human" then
+        local s = smootherstep(a)
+        if a > 0.72 and a < 1.0 then
+            s = s + math.sin((a - 0.72) / 0.28 * math.pi) * 0.035
+        end
+        return s
+    end
+    return smoothstep(a)
+end
+
+local function note_error(key, pr)
+    if pr.pos_sigma <= 0 and pr.accuracy >= 1.0 then return 0, 0 end
+    local ex = clamp(gauss(key, 11, pr.pos_sigma), -pr.pos_cap, pr.pos_cap)
+    local ey = clamp(gauss(key, 23, pr.pos_sigma), -pr.pos_cap, pr.pos_cap)
+    if pr.accuracy < 1.0 and hash01(key, 977) > pr.accuracy then
+        local ang = hash01(key, 1399) * 2 * math.pi
+        ex = ex + math.cos(ang) * pr.miss_offset
+        ey = ey + math.sin(ang) * pr.miss_offset
+        if AIM.counted_miss ~= key then
+            AIM.counted_miss = key
+            AIM.misses = AIM.misses + 1
+        end
+    end
+    return ex, ey
+end
+
+-- Returns the screen point to be on this frame, or nil for nothing to do.
+local function plan(note, dt, pr, t)
+    local eta = note.eta - CFG.latency
+    local toff = pr.timing_bias + gauss(note.key, 37, pr.timing_sigma)
+    eta = eta + toff
+
+    local travel = math.max(pr.travel_lead, 1e-3)
+    if pr.ease == "snap" then
+        travel = math.max(pr.snap_window or 0.035, 1e-3)
+    elseif eta > travel then
+        -- Too early to be moving for this note under this profile. Drift
+        -- around the last note's landing point, not around the cursor: a
+        -- drift anchored to where the cursor already is walks away.
+        if pr.idle_drift > 0 then
+            local cx, cy = AIM.current()
+            local rx = AIM.rest_x or cx
+            local ry = AIM.rest_y or cy
+            return rx + math.sin(t * 0.9) * pr.idle_drift,
+                   ry + math.cos(t * 0.7) * pr.idle_drift
+        end
+        return nil
+    end
+
+    local tx, ty = project_arrival(note, 0)
+    if not tx then return nil end
+
+    local ex, ey = note_error(note.key, pr)
+    tx, ty = tx + ex, ty + ey
+    AIM.rest_x, AIM.rest_y = tx, ty
+
+    local alpha = clamp(1 - (eta / travel), 0, 1)
+    local a = ease_for(pr, alpha, travel, eta)
+
+    local cx, cy = AIM.current()
+    -- On a new note, ease from where the cursor actually is rather than from
+    -- the last note's pixel: the cursor may have been dragged meanwhile.
+    if AIM.last_key ~= note.key then
+        AIM.last_key = note.key
+        AIM.from_x, AIM.from_y = cx, cy
+    end
+    local fx = AIM.from_x or cx
+    local fy = AIM.from_y or cy
+
+    local gx = lerp(fx, tx, a)
+    local gy = lerp(fy, ty, a)
+
+    if pr.tremor_amp > 0 then
+        local w = t * pr.tremor_hz * 2 * math.pi
+        gx = gx + math.sin(w) * pr.tremor_amp
+        gy = gy + math.cos(w * 0.83 + 1.1) * pr.tremor_amp
+    end
+
+    return gx, gy
+end
+
+-- ===========================================================================
+-- 7. menu
+-- ===========================================================================
+-- Immediate mode: UI.AddTab's callback runs every frame, so the widgets are
+-- declared each frame and their values live under their ids.
+
+local STATUS = {
+    parts = 0, live = 0, eta = -1, target = "none",
+    out = "none", focus = true,
+}
+
+local MODE_ITEMS = { "Legit", "Semi", "Blatant" }
+
+local function sync_from_ui()
+    if not HAS_UI then return end
+    local v
+
+    v = UI.GetValue("ssa_on")
+    if type(v) == "boolean" then CFG.enabled = v end
+
+    v = UI.GetValue("ssa_mode")
+    if type(v) == "number" then CFG.mode = math.floor(v) + 1 end
+
+    v = UI.GetValue("ssa_latency")
+    if type(v) == "number" then CFG.latency = v / 1000 end
+
+    v = UI.GetValue("ssa_minspeed")
+    if type(v) == "number" then CFG.min_speed = v end
+    v = UI.GetValue("ssa_maxdist")
+    if type(v) == "number" then CFG.max_dist = v end
+    v = UI.GetValue("ssa_maxeta")
+    if type(v) == "number" then CFG.max_eta = v end
+    v = UI.GetValue("ssa_hitdist")
+    if type(v) == "number" then CFG.hit_dist = v end
+    v = UI.GetValue("ssa_focus")
+    if type(v) == "boolean" then CFG.require_focus = v end
+
+    local pr = prof()
+    local p = pr.key
+    v = UI.GetValue("ssa_" .. p .. "_lead")
+    if type(v) == "number" then pr.travel_lead = v / 1000 end
+    v = UI.GetValue("ssa_" .. p .. "_settle")
+    if type(v) == "number" then pr.settle = v / 1000 end
+    v = UI.GetValue("ssa_" .. p .. "_tsig")
+    if type(v) == "number" then pr.timing_sigma = v / 1000 end
+    v = UI.GetValue("ssa_" .. p .. "_tbias")
+    if type(v) == "number" then pr.timing_bias = v / 1000 end
+    v = UI.GetValue("ssa_" .. p .. "_psig")
+    if type(v) == "number" then pr.pos_sigma = v end
+    v = UI.GetValue("ssa_" .. p .. "_tremor")
+    if type(v) == "number" then pr.tremor_amp = v end
+    v = UI.GetValue("ssa_" .. p .. "_speed")
+    if type(v) == "number" then pr.max_speed = v end
+    v = UI.GetValue("ssa_" .. p .. "_acc")
+    if type(v) == "number" then pr.accuracy = v / 100 end
+end
+
+local function build_page(sec, pr)
+    local p = pr.key
+    sec:SliderInt("ssa_" .. p .. "_lead", "Travel lead (ms)", 0, 600,
+        math.floor(pr.travel_lead * 1000))
+    sec:Tip("How long before the note lands the cursor starts moving")
+    sec:SliderInt("ssa_" .. p .. "_settle", "Settle early (ms)", 0, 200,
+        math.floor(pr.settle * 1000))
+    sec:SliderInt("ssa_" .. p .. "_tsig", "Timing jitter (ms)", 0, 80,
+        math.floor(pr.timing_sigma * 1000))
+    sec:SliderInt("ssa_" .. p .. "_tbias", "Timing bias (ms)", -60, 60,
+        math.floor(pr.timing_bias * 1000))
+    sec:SliderFloat("ssa_" .. p .. "_psig", "Position sigma (px)", 0, 40,
+        pr.pos_sigma, "%.1f")
+    sec:SliderFloat("ssa_" .. p .. "_tremor", "Hand tremor (px)", 0, 12,
+        pr.tremor_amp, "%.1f")
+    sec:SliderInt("ssa_" .. p .. "_speed", "Max speed (px/s, 0 = off)", 0, 12000,
+        math.floor(pr.max_speed))
+    sec:SliderFloat("ssa_" .. p .. "_acc", "Target accuracy (%)", 50, 100,
+        pr.accuracy * 100, "%.1f")
+end
+
+local function build_tab(tab)
+    local main = tab:Section("Autoplay", "Left")
+    main:Toggle("ssa_on", "Enabled", CFG.enabled)
+    local kb = main:Keybind("ssa_kb", 0, "toggle")
+    if kb and kb.AddToHotkey then
+        pcall(function() kb:AddToHotkey("Autoplay", "ssa_on") end)
+    end
+    main:Combo("ssa_mode", "Mode", MODE_ITEMS, CFG.mode - 1)
+    main:Tip("Legit misses on purpose to hold its accuracy target")
+    main:SliderInt("ssa_latency", "Latency (ms)", -200, 200,
+        math.floor(CFG.latency * 1000))
+    main:Tip("Hitting late: raise it. Hitting early: lower it.")
+    main:Toggle("ssa_focus", "Only while Roblox is focused", CFG.require_focus)
+
+    local st = tab:Section("Status", "Left")
+    st:Text(string.format("parts tracked   %d", STATUS.parts))
+    st:Text(string.format("approaching     %d", STATUS.live))
+    st:Text(string.format("next arrival    %s",
+        STATUS.eta >= 0 and string.format("%.0f ms", STATUS.eta * 1000) or "none"))
+    st:Text(string.format("target          %s", STATUS.target))
+    st:Text(string.format("cursor output   %s", STATUS.out))
+    st:Text(string.format("planned misses  %d", AIM.misses))
+    if not STATUS.focus then
+        st:Text("roblox not focused - input held")
+    end
+    st:Button("Rescan workspace", function()
+        TRACK.last_scan = -1e9
+        log("rescan queued")
+    end)
+
+    local det = tab:Section("Detection", "Right")
+    det:Text("A note is any part flying at the camera.")
+    det:Text("Widen these if notes are missed.")
+    det:Spacing()
+    det:SliderFloat("ssa_minspeed", "Min closing speed (studs/s)", 1, 300,
+        CFG.min_speed, "%.0f")
+    det:SliderFloat("ssa_maxdist", "Max distance (studs)", 20, 2000,
+        CFG.max_dist, "%.0f")
+    det:SliderFloat("ssa_maxeta", "Max lookahead (s)", 0.5, 15,
+        CFG.max_eta, "%.1f")
+    det:SliderFloat("ssa_hitdist", "Hit distance (studs)", -20, 60,
+        CFG.hit_dist, "%.1f")
+    det:Tip("Distance from the camera at which a note counts as landed")
+
+    local hum = tab:Section("Humanize", "Right", { "Legit", "Semi", "Blatant" }, 420)
+    if hum.page == 0 then
+        build_page(hum, P[1])
+    elseif hum.page == 1 then
+        build_page(hum, P[2])
+    else
+        hum:Text("Blatant snaps onto the note and has")
+        hum:Text("nothing to humanize.")
+        hum:SliderInt("ssa_blatant_snap", "Snap window (ms)", 5, 200,
+            math.floor((P[3].snap_window or 0.035) * 1000))
+    end
+end
+
+-- ===========================================================================
+-- 8. loop
+-- ===========================================================================
+
+local SSA = {}
+local running = true
+local conn = nil
+
+local function step(dt)
+    if not running then return end
+    local t = now()
+    if not isfinite(dt) or dt <= 0 then dt = 1 / 240 end
+
+    sync_from_ui()
+
+    local v = HAS_UI and UI.GetValue("ssa_blatant_snap") or nil
+    if type(v) == "number" then P[3].snap_window = v / 1000 end
+
+    local cam = Workspace.CurrentCamera
+    local cam_pos
+    if cam then pcall(function() cam_pos = cam.Position end) end
+    if not cam_pos then
+        gate("nocam", "no CurrentCamera.Position - autoplay idle")
+        return
+    end
+
+    if t - TRACK.last_scan > CFG.rescan then
+        TRACK.last_scan = t
+        TRACK.scan()
+    end
+
+    TRACK.step(t, cam_pos)
+    local note = TRACK.pick()
+
+    STATUS.parts = #TRACK.parts
+    STATUS.live = #TRACK.live
+    STATUS.eta = note and note.eta or -1
+    STATUS.target = "none"
+    if note then
+        pcall(function() STATUS.target = note.inst.Name end)
+    end
+    STATUS.out = HAS_MOVE_ABS and "mousemoveabs"
+        or (HAS_MOVE_REL and "mousemoverel" or "none")
+
+    local focused = true
+    if HAS_ACTIVE then
+        local ok, a = pcall(isrbxactive)
+        if ok then focused = a and true or false end
+    end
+    STATUS.focus = focused
+
+    if not CFG.enabled then return end
+    if CFG.require_focus and not focused then return end
+    if not note then return end
+
+    local pr = prof()
+    local gx, gy = plan(note, dt, pr, t)
+    if not gx then return end
+    AIM.move(gx, gy, dt, pr)
+end
+
+-- ===========================================================================
+-- 9. api
+-- ===========================================================================
+
+function SSA.status()
+    return {
+        enabled = CFG.enabled,
+        mode = prof().key,
+        parts = STATUS.parts,
+        approaching = STATUS.live,
+        eta_ms = STATUS.eta >= 0 and STATUS.eta * 1000 or -1,
+        output = STATUS.out,
+        focused = STATUS.focus,
+        planned_misses = AIM.misses,
+    }
+end
+
+function SSA.set(key, value)
+    if CFG[key] == nil then
+        log("no config key '%s'", tostring(key))
+        return false
+    end
+    CFG[key] = value
+    if HAS_UI then
+        if key == "enabled" then pcall(UI.SetValue, "ssa_on", value) end
+        if key == "latency" then pcall(UI.SetValue, "ssa_latency", value * 1000) end
+    end
+    log("%s = %s", key, tostring(value))
+    return true
+end
+
+function SSA.mode(name)
+    for i = 1, #P do
+        if P[i].key == name then
+            CFG.mode = i
+            if HAS_UI then pcall(UI.SetValue, "ssa_mode", i - 1) end
+            log("mode: %s", P[i].label)
+            return true
+        end
+    end
+    log("no mode '%s' (legit, semi, blatant)", tostring(name))
+    return false
+end
+
+function SSA.rescan()
+    TRACK.last_scan = -1e9
+    log("rescan queued")
+end
+
+function SSA.unload()
+    running = false
+    if conn then pcall(function() conn:Disconnect() end) conn = nil end
+    if HAS_UI and type(UI.RemoveTab) == "function" then
+        pcall(UI.RemoveTab, "Autoplay")
+    end
+    _G.SSA = nil
+    log("unloaded")
+end
+
+-- ===========================================================================
+-- 10. start
+-- ===========================================================================
+
+do
+    local name, ver = "unknown", "?"
+    if type(identifyexecutor) == "function" then
+        local ok, a, b = pcall(identifyexecutor)
+        if ok then name = a or name; ver = b or ver end
+    end
+    log("ss autoplay on %s %s", tostring(name), tostring(ver))
+end
+
+if not HAS_W2S then
+    log("WorldToScreen is missing from this build - aiming cannot work, "
+        .. "everything else still reports")
+end
+if not (HAS_MOVE_ABS or HAS_MOVE_REL) then
+    log("no mouse output function - autoplay will track but not move")
+end
+
+if HAS_UI then
+    UI.AddTab("Autoplay", build_tab)
+    log("menu tab 'Autoplay' added")
+else
+    log("UI global missing - no menu. Drive it with _G.SSA.set(\"enabled\", true) "
+        .. "and _G.SSA.mode(\"semi\")")
+end
+
+if type(setrobloxinput) == "function" then
+    pcall(setrobloxinput, true)
+end
+
+conn = RunService.RenderStepped:Connect(step)
+
+_G.SSA = SSA
+
+if HAS_NOTIFY then
+    pcall(notify, "Autoplay loaded - see the Autoplay tab", "Sound Space", 4)
+end
+
+log("ready. mode=%s output=%s", prof().key,
+    HAS_MOVE_ABS and "mousemoveabs" or (HAS_MOVE_REL and "mousemoverel" or "none"))
