@@ -35,26 +35,46 @@ Sound Space's internals were not supplied — no dump, no symbols — so nothing
 here looks for a note by name, path, attribute or chart table. A note is
 identified by what it does:
 
-1. Every `BasePart` in Workspace is collected, depth-limited, once a second.
-2. Each frame, each part's distance to the camera is compared with last
-   frame's. Closing speed and the velocity vector come out of that
-   difference — measured, not assumed.
-3. A part is a note while it is closing faster than `min_speed`, is nearer
-   than `max_dist`, and lands within `max_eta`. Arrival time is
+1. Every `BasePart` in Workspace is collected, depth-limited, every two
+   seconds.
+2. Each sweep, each part's **world-space velocity** is measured from its own
+   two most recent positions.
+3. A part is a note while its own speed exceeds `min_speed`, the component
+   of that velocity aimed at the camera exceeds half of it, it is nearer
+   than `max_dist`, and it lands within `max_eta`. Arrival time is
    `(distance − hit_distance) / closing_speed`.
-4. The note with the smallest positive arrival time is the target.
+4. The note with the smallest positive arrival time is the target, held
+   sticky until it lands or something arrives 60 ms sooner.
 
-This survives any note representation — parts, models, pooled and recycled
-objects — because it only reads `Position`, and it needs no calibration.
+Measuring the part's own velocity rather than its distance to the camera is
+what makes this camera-independent. Distance-to-camera changes when the
+*camera* moves, so turning with the mouse made every wall and floor look
+like it was closing in and the cursor chased scenery. A static part has zero
+world velocity no matter where the camera points.
 
-The one assumption it makes is that **the camera is static**, which is what
-makes "distance is closing" mean "a note is coming". If the camera sweeps,
-the whole room closes at once; the script detects that case (more than 60
-parts approaching) and says so in one line rather than aiming at scenery.
+Once notes are seen, their parent container is remembered and later sweeps
+cover only that container.
 
 Detection thresholds are sliders on the right of the tab. Widen them if notes
 are being missed; the Status section shows how many parts are tracked and how
 many are currently classed as approaching.
+
+## cost
+
+Every `Position` read crosses the emulator boundary, so the number of reads
+per second is the thing that decides whether the game stutters:
+
+| | parts | rate | reads/sec |
+|---|---|---|---|
+| first build | up to 2000 | every rendered frame | ~480,000 at 240 fps |
+| now, searching | up to 600 | 30 Hz | 18,000 |
+| now, narrowed to the note container | container children | 90 Hz (`Sweep rate`) | a few thousand |
+| now, autoplay off | up to 600 | 2 Hz | 1,200 |
+
+Between sweeps the target is carried forward on the velocity already
+measured, which costs nothing, so dropping the sweep rate costs far less
+accuracy than it looks like it should. **Lower `Sweep rate` first if the
+game still stutters.**
 
 ## prediction
 
@@ -97,6 +117,15 @@ same error — the movement reads as a hand instead of a filter, and the same
 run twice behaves the same way.
 
 Each row is a slider on the Humanize section, which is paged per mode.
+
+## when you move the mouse
+
+"Hands off while you move the mouse" is on by default. The cursor's real
+position is read from `Player:GetMouse()` every frame rather than assumed
+from the last command, so the script always knows where the pointer actually
+is; if it is more than `yield_px` from where the script last put it, that was
+you, and aiming stops for `yield_time` seconds. The Status section shows
+`your mouse has it - hands off` while that is in effect.
 
 ## controls
 

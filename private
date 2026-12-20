@@ -68,11 +68,22 @@ local CFG = {
 
     latency = 0.0,            -- seconds, input-to-hit. Dial in by hand.
 
-    rescan = 1.0,             -- seconds between workspace rescans
-    scan_depth = 6,
-    max_parts = 2000,
+    rescan = 2.0,             -- seconds between workspace rescans
+    scan_depth = 4,
+    max_parts = 600,
+
+    -- Every Position read crosses the emulator boundary, so the sweep rate
+    -- is capped independently of the frame rate. Between sweeps the target
+    -- is extrapolated from the velocity already measured, which costs
+    -- nothing and is just as accurate over a few milliseconds.
+    sweep_hz = 90,            -- tracking sweeps per second while enabled
+    idle_sweep_hz = 2,        -- while disabled, only enough to fill Status
+    narrow = true,            -- after notes are found, sweep only their parent
 
     require_focus = true,     -- do not move the mouse unless Roblox is focused
+    yield = true,             -- stop aiming while the user is moving the mouse
+    yield_px = 90,            -- how far off our last command counts as "theirs"
+    yield_time = 0.35,        -- seconds of hands-off after they move it
 }
 
 -- Behaviour profiles. Screen distances are pixels, times are seconds.
@@ -164,6 +175,14 @@ local function isfinite(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
 end
 
+-- Component of velocity (vx,vy,vz) heading from `from` toward `to`.
+local function closing_along(vx, vy, vz, from, to)
+    local ux, uy, uz = to.X - from.X, to.Y - from.Y, to.Z - from.Z
+    local m = math.sqrt(ux * ux + uy * uy + uz * uz)
+    if m < 1e-6 then return 0 end
+    return (vx * ux + vy * uy + vz * uz) / m
+end
+
 -- Deterministic pseudo random in [0,1). Modulus stays at 2^20: Lua numbers
 -- are doubles and a multiply past 2^53 silently drops the low bits the
 -- mixing depends on.
@@ -204,11 +223,15 @@ end
 
 local TRACK = {
     parts = {},        -- array of { inst = BasePart, key = address }
-    prev = {},         -- [address] = { d = number, t = number, px,py,pz }
+    prev = {},         -- [address] = { t, px, py, pz }
     live = {},         -- this frame's approaching parts
     last_scan = -1e9,
+    last_sweep = -1e9,
     scanned = 0,
     truncated = false,
+    focus = nil,       -- [derived] the container notes actually came from
+    focus_seen = -1e9,
+    locked = nil,      -- the note currently being aimed at
 }
 
 local function part_key(inst)
@@ -217,42 +240,60 @@ local function part_key(inst)
     return nil
 end
 
-function TRACK.scan()
+-- Sweeping every BasePart in Workspace costs one emulator round trip per
+-- part per sweep, which is what made the game stutter. Once a note has been
+-- seen, its parent is remembered and only that container is swept.
+function TRACK.scan(t)
     local parts = {}
-    local visited = 0
     local truncated = false
+    local visited = 0
 
-    local function walk(inst, depth)
-        if depth > CFG.scan_depth then return end
+    local function take(c)
         if #parts >= CFG.max_parts then truncated = true return end
-        local children
-        if not pcall(function() children = inst:GetChildren() end) then return end
-        if not children then return end
-        for i = 1, #children do
-            local c = children[i]
-            visited = visited + 1
-            local isPart = false
-            pcall(function() isPart = c:IsA("BasePart") end)
-            if isPart then
-                if #parts < CFG.max_parts then
-                    -- resolve the address once per scan, not once per frame
-                    local k = part_key(c)
-                    if k then parts[#parts + 1] = { inst = c, key = k } end
-                else
-                    truncated = true
-                end
-            end
-            walk(c, depth + 1)
+        local isPart = false
+        pcall(function() isPart = c:IsA("BasePart") end)
+        if isPart then
+            local k = part_key(c)
+            if k then parts[#parts + 1] = { inst = c, key = k } end
         end
     end
 
-    walk(Workspace, 0)
+    local narrowed = false
+    if CFG.narrow and TRACK.focus and (t - TRACK.focus_seen) < 5.0 then
+        local children
+        if pcall(function() children = TRACK.focus:GetChildren() end) and children then
+            for i = 1, #children do
+                visited = visited + 1
+                take(children[i])
+            end
+            narrowed = true
+        else
+            TRACK.focus = nil
+        end
+    end
+
+    if not narrowed then
+        local function walk(inst, depth)
+            if depth > CFG.scan_depth then return end
+            if #parts >= CFG.max_parts then truncated = true return end
+            local children
+            if not pcall(function() children = inst:GetChildren() end) then return end
+            if not children then return end
+            for i = 1, #children do
+                visited = visited + 1
+                take(children[i])
+                walk(children[i], depth + 1)
+            end
+        end
+        walk(Workspace, 0)
+    end
 
     TRACK.parts = parts
     TRACK.scanned = visited
     TRACK.truncated = truncated
+    TRACK.narrowed = narrowed
     if truncated then
-        gate("trunc", "workspace scan hit the %d part cap - raise max_parts if notes are being missed",
+        gate("trunc", "part cap of %d reached - raise max_parts if notes are missed",
             CFG.max_parts)
     end
     return #parts
@@ -264,35 +305,50 @@ function TRACK.step(t, cam_pos)
     local parts = TRACK.parts
     local prev = TRACK.prev
     local fresh = {}
+    local min_speed = CFG.min_speed
 
     -- One pcall around the whole sweep rather than two per part: at a few
-    -- thousand parts and a few hundred frames a second, per-part pcalls cost
-    -- more than the work. A destroyed instance aborts the frame and triggers
-    -- a rescan, which is the only way the read can fail here.
+    -- hundred parts and a high frame rate, per-part pcalls cost more than
+    -- the work. A destroyed instance aborts the sweep and triggers a
+    -- rescan, which is the only way the read can fail here.
     local ok = pcall(function()
         for i = 1, #parts do
             local rec = parts[i]
             local pos = rec.inst.Position
             local key = rec.key
-            local d = dist3(pos, cam_pos)
             local was = prev[key]
-            fresh[key] = { d = d, t = t, px = pos.X, py = pos.Y, pz = pos.Z }
+            fresh[key] = { t = t, px = pos.X, py = pos.Y, pz = pos.Z }
             if was then
                 local dt = t - was.t
-                if dt > 1e-4 and d < CFG.max_dist then
-                    local closing = (was.d - d) / dt
-                    if closing >= CFG.min_speed then
-                        local eta = (d - CFG.hit_dist) / closing
-                        if eta > 0 and eta < CFG.max_eta then
-                            live[#live + 1] = {
-                                inst = rec.inst,
-                                key = key,
-                                eta = eta,
-                                pos = pos,
-                                vx = (pos.X - was.px) / dt,
-                                vy = (pos.Y - was.py) / dt,
-                                vz = (pos.Z - was.pz) / dt,
-                            }
+                if dt > 1e-4 then
+                    -- World-space velocity. This is the whole trick: it is
+                    -- measured between two positions of the part itself, so
+                    -- it does not care where the camera is or how fast it is
+                    -- turning. Distance-to-camera does, which is why moving
+                    -- the mouse used to make the entire room look like it
+                    -- was closing in.
+                    local vx = (pos.X - was.px) / dt
+                    local vy = (pos.Y - was.py) / dt
+                    local vz = (pos.Z - was.pz) / dt
+                    local speed = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    if speed >= min_speed then
+                        local d = dist3(pos, cam_pos)
+                        if d < CFG.max_dist then
+                            local closing = closing_along(vx, vy, vz, pos, cam_pos)
+                            -- must be heading at the camera, not merely moving
+                            if closing >= min_speed * 0.5 then
+                                local eta = (d - CFG.hit_dist) / closing
+                                if eta > 0 and eta < CFG.max_eta then
+                                    live[#live + 1] = {
+                                        inst = rec.inst,
+                                        key = key,
+                                        eta = eta,
+                                        t = t,
+                                        pos = pos,
+                                        vx = vx, vy = vy, vz = vz,
+                                    }
+                                end
+                            end
                         end
                     end
                 end
@@ -302,32 +358,90 @@ function TRACK.step(t, cam_pos)
 
     if not ok then
         TRACK.last_scan = -1e9
-        gate("stale", "a tracked part went away mid-frame - rescanning")
+        gate("stale", "a tracked part went away mid-sweep - rescanning")
         return TRACK.live
     end
 
     TRACK.prev = fresh
     TRACK.live = live
 
-    -- A static camera is what makes distance-closing mean "a note is coming".
-    -- If the camera sweeps, the whole room closes at once; say so rather than
-    -- aiming at scenery.
-    if #live > 60 then
-        gate("fooled", "%d parts are closing at once - camera is probably moving, "
-            .. "targeting the nearest arrival anyway", #live)
+    -- Remember where notes live so the next scan can skip the rest of the
+    -- map. Majority parent of this sweep's hits.
+    if CFG.narrow and #live > 0 then
+        local tally, best, bestn = {}, nil, 0
+        pcall(function()
+            for i = 1, #live do
+                local par = live[i].inst.Parent
+                if par then
+                    local n = (tally[par] or 0) + 1
+                    tally[par] = n
+                    if n > bestn then best, bestn = par, n end
+                end
+            end
+        end)
+        if best and bestn >= 2 then
+            if TRACK.focus ~= best then
+                TRACK.focus = best
+                TRACK.last_scan = -1e9
+                local nm = "?"
+                pcall(function() nm = best:GetFullName() end)
+                log("notes are under %s - narrowing the sweep to it", nm)
+            end
+            TRACK.focus_seen = t
+        end
     end
+
     return live
 end
 
-function TRACK.pick()
-    local best, bestEta = nil, math.huge
+-- Sticky target: re-picking the global minimum every sweep lets two notes
+-- with near-equal arrival times trade the cursor back and forth.
+function TRACK.pick(t)
     local live = TRACK.live
+    local best, bestEta = nil, math.huge
+    local held = nil
+    local lockKey = TRACK.locked
+
     for i = 1, #live do
-        if live[i].eta < bestEta then
-            best, bestEta = live[i], live[i].eta
-        end
+        local n = live[i]
+        if n.eta < bestEta then best, bestEta = n, n.eta end
+        if lockKey and n.key == lockKey then held = n end
     end
+
+    -- keep the held note until it lands or something arrives clearly sooner
+    if held and best and held ~= best then
+        if held.eta <= best.eta + 0.06 then best = held end
+    elseif held and not best then
+        best = held
+    end
+
+    TRACK.locked = best and best.key or nil
     return best
+end
+
+-- Between sweeps, move the note forward on the velocity already measured
+-- instead of paying for another round trip.
+function TRACK.extrapolate(note, t)
+    if not note then return nil end
+    local age = t - (note.t or t)
+    if age <= 0 or age > 0.25 then return note end
+    local out = note
+    -- Position and arrival time have to move together or the projection
+    -- aims at where the note was while timing it for where it will be.
+    local ok = pcall(function()
+        out = {
+            inst = note.inst,
+            key = note.key,
+            eta = note.eta - age,
+            t = t,
+            pos = Vector3.new(note.pos.X + note.vx * age,
+                              note.pos.Y + note.vy * age,
+                              note.pos.Z + note.vz * age),
+            vx = note.vx, vy = note.vy, vz = note.vz,
+        }
+    end)
+    if not ok then return note end
+    return out
 end
 
 -- ===========================================================================
@@ -375,11 +489,48 @@ local function project_arrival(note, lead_t)
     return nil
 end
 
+-- The real cursor, straight from the engine. Tracking our own last
+-- commanded position instead lets the two drift apart the moment the user
+-- touches the mouse, and every later move is then computed from a position
+-- the cursor is not at.
+function AIM.real()
+    if AIM.mouse == nil then
+        local m
+        if LocalPlayer and pcall(function() m = LocalPlayer:GetMouse() end) and m then
+            AIM.mouse = m
+        else
+            AIM.mouse = false
+        end
+    end
+    if not AIM.mouse then return nil end
+    local x, y
+    if pcall(function() x = AIM.mouse.X; y = AIM.mouse.Y end)
+        and type(x) == "number" and type(y) == "number" then
+        return x, y
+    end
+    return nil
+end
+
 function AIM.current()
+    local rx, ry = AIM.real()
+    if rx then return rx, ry end
     if AIM.sx and AIM.sy then return AIM.sx, AIM.sy end
     local vp = viewport()
     if vp then return vp.X * 0.5, vp.Y * 0.5 end
     return 0, 0
+end
+
+-- True when the cursor is somewhere we did not put it.
+function AIM.user_moved(t)
+    local rx, ry = AIM.real()
+    if not rx or not AIM.sx then return false end
+    local dx, dy = rx - AIM.sx, ry - AIM.sy
+    if (dx * dx + dy * dy) > (CFG.yield_px * CFG.yield_px) then
+        AIM.user_at = t
+        AIM.sx, AIM.sy = rx, ry
+        return true
+    end
+    return false
 end
 
 function AIM.move(sx, sy, dt, pr)
@@ -527,7 +678,7 @@ end
 
 local STATUS = {
     parts = 0, live = 0, eta = -1, target = "none",
-    out = "none", focus = true,
+    out = "none", focus = true, yielding = false, narrowed = false,
 }
 
 local MODE_ITEMS = { "Legit", "Semi", "Blatant" }
@@ -555,6 +706,12 @@ local function sync_from_ui()
     if type(v) == "number" then CFG.hit_dist = v end
     v = UI.GetValue("ssa_focus")
     if type(v) == "boolean" then CFG.require_focus = v end
+    v = UI.GetValue("ssa_yield")
+    if type(v) == "boolean" then CFG.yield = v end
+    v = UI.GetValue("ssa_sweep")
+    if type(v) == "number" then CFG.sweep_hz = v end
+    v = UI.GetValue("ssa_narrow")
+    if type(v) == "boolean" then CFG.narrow = v end
 
     local pr = prof()
     local p = pr.key
@@ -610,6 +767,8 @@ local function build_tab(tab)
         math.floor(CFG.latency * 1000))
     main:Tip("Hitting late: raise it. Hitting early: lower it.")
     main:Toggle("ssa_focus", "Only while Roblox is focused", CFG.require_focus)
+    main:Toggle("ssa_yield", "Hands off while you move the mouse", CFG.yield)
+    main:Tip("Stops the cursor fighting you when you take over")
 
     local st = tab:Section("Status", "Left")
     st:Text(string.format("parts tracked   %d", STATUS.parts))
@@ -619,8 +778,13 @@ local function build_tab(tab)
     st:Text(string.format("target          %s", STATUS.target))
     st:Text(string.format("cursor output   %s", STATUS.out))
     st:Text(string.format("planned misses  %d", AIM.misses))
+    st:Text(string.format("sweep           %d Hz%s", math.floor(CFG.sweep_hz),
+        STATUS.narrowed and ", narrowed" or ", whole map"))
     if not STATUS.focus then
         st:Text("roblox not focused - input held")
+    end
+    if STATUS.yielding then
+        st:Text("your mouse has it - hands off")
     end
     st:Button("Rescan workspace", function()
         TRACK.last_scan = -1e9
@@ -640,6 +804,12 @@ local function build_tab(tab)
     det:SliderFloat("ssa_hitdist", "Hit distance (studs)", -20, 60,
         CFG.hit_dist, "%.1f")
     det:Tip("Distance from the camera at which a note counts as landed")
+    det:Spacing()
+    det:SliderInt("ssa_sweep", "Sweep rate (Hz)", 15, 240,
+        math.floor(CFG.sweep_hz))
+    det:Tip("Lower this first if the game stutters")
+    det:Toggle("ssa_narrow", "Sweep only the note container", CFG.narrow)
+    det:Tip("Found automatically once notes are seen")
 
     local hum = tab:Section("Humanize", "Right", { "Legit", "Semi", "Blatant" }, 420)
     if hum.page == 0 then
@@ -682,14 +852,30 @@ local function step(dt)
 
     if t - TRACK.last_scan > CFG.rescan then
         TRACK.last_scan = t
-        TRACK.scan()
+        TRACK.scan(t)
     end
 
-    TRACK.step(t, cam_pos)
-    local note = TRACK.pick()
+    -- Sweeping on every rendered frame is what made the game stutter: each
+    -- part costs an emulator round trip. Sweep on a clock of its own and
+    -- carry the target forward on its measured velocity in between.
+    local hz = CFG.enabled and CFG.sweep_hz or CFG.idle_sweep_hz
+    -- Before the note container is known, a sweep covers the whole map, so
+    -- it runs slower. Finding the first note does not need 90 Hz; following
+    -- one does.
+    if CFG.enabled and not TRACK.narrowed and hz > 30 then hz = 30 end
+    if hz < 1 then hz = 1 end
+    local swept = false
+    if t - TRACK.last_sweep >= (1.0 / hz) then
+        TRACK.last_sweep = t
+        TRACK.step(t, cam_pos)
+        swept = true
+    end
+    local note = TRACK.pick(t)
+    if note and not swept then note = TRACK.extrapolate(note, t) end
 
     STATUS.parts = #TRACK.parts
     STATUS.live = #TRACK.live
+    STATUS.narrowed = TRACK.narrowed and true or false
     STATUS.eta = note and note.eta or -1
     STATUS.target = "none"
     if note then
@@ -708,6 +894,15 @@ local function step(dt)
     if not CFG.enabled then return end
     if CFG.require_focus and not focused then return end
     if not note then return end
+
+    if CFG.yield then
+        AIM.user_moved(t)
+        if AIM.user_at and (t - AIM.user_at) < CFG.yield_time then
+            STATUS.yielding = true
+            return
+        end
+    end
+    STATUS.yielding = false
 
     local pr = prof()
     local gx, gy = plan(note, dt, pr, t)
@@ -728,6 +923,9 @@ function SSA.status()
         eta_ms = STATUS.eta >= 0 and STATUS.eta * 1000 or -1,
         output = STATUS.out,
         focused = STATUS.focus,
+        yielding = STATUS.yielding,
+        narrowed = STATUS.narrowed,
+        sweep_hz = CFG.sweep_hz,
         planned_misses = AIM.misses,
     }
 end
