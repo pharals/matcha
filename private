@@ -69,8 +69,10 @@ local CFG = {
     latency = 0.0,            -- seconds, input-to-hit. Dial in by hand.
 
     rescan = 2.0,             -- seconds between workspace rescans
-    scan_depth = 4,
-    max_parts = 600,
+    scan_depth = 6,
+    max_parts = 1500,
+    exclude_characters = true,  -- player avatars move; they are not notes
+    name_filter = "",           -- if set, only parts whose full name contains this
 
     -- Every Position read crosses the emulator boundary, so the sweep rate
     -- is capped independently of the frame rate. Between sweeps the target
@@ -79,6 +81,8 @@ local CFG = {
     sweep_hz = 90,            -- tracking sweeps per second while enabled
     idle_sweep_hz = 2,        -- while disabled, only enough to fill Status
     narrow = true,            -- after notes are found, sweep only their parent
+    narrow_votes = 3,         -- sweeps a container must win before narrowing
+    narrow_max = 10.0,        -- force a full sweep at least this often
 
     require_focus = true,     -- do not move the mouse unless Roblox is focused
     yield = true,             -- stop aiming while the user is moving the mouse
@@ -231,8 +235,27 @@ local TRACK = {
     truncated = false,
     focus = nil,       -- [derived] the container notes actually came from
     focus_seen = -1e9,
+    focus_since = -1e9,
+    votes = {},        -- [container] = sweeps it produced notes in
     locked = nil,      -- the note currently being aimed at
+    chars = {},        -- player character models, excluded from tracking
+    movers = {},       -- diagnostics: biggest movers of the last sweep
 }
+
+-- Avatars move whenever anyone walks or turns, they sit close to the camera,
+-- and in the hub there are a dozen of them. They were most of what the
+-- tracker was locking onto.
+local function character_set()
+    local set = {}
+    pcall(function()
+        local list = Players:GetPlayers()
+        for i = 1, #list do
+            local ch = list[i].Character
+            if ch then set[ch] = true end
+        end
+    end)
+    return set
+end
 
 local function part_key(inst)
     local ok, addr = pcall(function() return inst.Address end)
@@ -247,15 +270,24 @@ function TRACK.scan(t)
     local parts = {}
     local truncated = false
     local visited = 0
+    TRACK.chars = CFG.exclude_characters and character_set() or {}
+
+    local chars = TRACK.chars
+    local filter = CFG.name_filter
+    if filter == "" then filter = nil end
 
     local function take(c)
         if #parts >= CFG.max_parts then truncated = true return end
         local isPart = false
         pcall(function() isPart = c:IsA("BasePart") end)
-        if isPart then
-            local k = part_key(c)
-            if k then parts[#parts + 1] = { inst = c, key = k } end
+        if not isPart then return end
+        if filter then
+            local full = ""
+            pcall(function() full = c:GetFullName() end)
+            if not string.find(full, filter, 1, true) then return end
         end
+        local k = part_key(c)
+        if k then parts[#parts + 1] = { inst = c, key = k } end
     end
 
     local narrowed = false
@@ -280,9 +312,13 @@ function TRACK.scan(t)
             if not pcall(function() children = inst:GetChildren() end) then return end
             if not children then return end
             for i = 1, #children do
+                local c = children[i]
                 visited = visited + 1
-                take(children[i])
-                walk(children[i], depth + 1)
+                -- skip an avatar and everything under it
+                if not (CFG.exclude_characters and chars[c]) then
+                    take(c)
+                    walk(c, depth + 1)
+                end
             end
         end
         walk(Workspace, 0)
@@ -305,6 +341,7 @@ function TRACK.step(t, cam_pos)
     local parts = TRACK.parts
     local prev = TRACK.prev
     local fresh = {}
+    local movers = {}
     local min_speed = CFG.min_speed
 
     -- One pcall around the whole sweep rather than two per part: at a few
@@ -331,6 +368,13 @@ function TRACK.step(t, cam_pos)
                     local vy = (pos.Y - was.py) / dt
                     local vz = (pos.Z - was.pz) / dt
                     local speed = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    if speed > 1.0 and #movers < 400 then
+                        movers[#movers + 1] = {
+                            inst = rec.inst, speed = speed,
+                            d = dist3(pos, cam_pos),
+                            closing = closing_along(vx, vy, vz, pos, cam_pos),
+                        }
+                    end
                     if speed >= min_speed then
                         local d = dist3(pos, cam_pos)
                         if d < CFG.max_dist then
@@ -364,10 +408,15 @@ function TRACK.step(t, cam_pos)
 
     TRACK.prev = fresh
     TRACK.live = live
+    table.sort(movers, function(a, b) return a.speed > b.speed end)
+    TRACK.movers = movers
 
-    -- Remember where notes live so the next scan can skip the rest of the
-    -- map. Majority parent of this sweep's hits.
-    if CFG.narrow and #live > 0 then
+    -- Narrowing has to be earned over several sweeps, and it has to be
+    -- escapable. The first version latched onto whatever moved first - in
+    -- the hub that is somebody's avatar - and then swept only that, so it
+    -- could never discover the real notes. A container now needs to win
+    -- repeatedly, and the sweep widens again on a timer regardless.
+    if CFG.narrow then
         local tally, best, bestn = {}, nil, 0
         pcall(function()
             for i = 1, #live do
@@ -379,15 +428,33 @@ function TRACK.step(t, cam_pos)
                 end
             end
         end)
+
         if best and bestn >= 2 then
-            if TRACK.focus ~= best then
+            local v = (TRACK.votes[best] or 0) + 1
+            TRACK.votes[best] = v
+            if TRACK.focus ~= best and v >= CFG.narrow_votes then
                 TRACK.focus = best
+                TRACK.focus_since = t
                 TRACK.last_scan = -1e9
                 local nm = "?"
                 pcall(function() nm = best:GetFullName() end)
-                log("notes are under %s - narrowing the sweep to it", nm)
+                log("narrowing to %s (%d notes, %d sweeps)", nm, bestn, v)
             end
-            TRACK.focus_seen = t
+            if TRACK.focus == best then TRACK.focus_seen = t end
+        end
+
+        -- give up the focus if it stops producing, or just periodically, so
+        -- a wrong lock cannot outlive the thing that caused it
+        if TRACK.focus then
+            local stale = (t - TRACK.focus_seen) > 2.0
+            local old = (t - TRACK.focus_since) > CFG.narrow_max
+            if stale or old then
+                TRACK.focus = nil
+                TRACK.votes = {}
+                TRACK.last_scan = -1e9
+                gate("widen", "widening the sweep again - the narrowed container stopped producing notes")
+                LOG_SEEN["widen"] = nil
+            end
         end
     end
 
@@ -573,6 +640,23 @@ function AIM.move(sx, sy, dt, pr)
         return false
     end
 
+    -- Did that actually do anything? If the game is holding the cursor,
+    -- every command lands on the floor and the autoplay looks broken for a
+    -- reason no amount of aim tuning will fix. Say so once.
+    local rx, ry = AIM.real()
+    if rx and AIM.sx then
+        local before = math.abs(rx - AIM.sx) + math.abs(ry - AIM.sy)
+        if before < 2 and (math.abs(sx - AIM.sx) + math.abs(sy - AIM.sy)) > 6 then
+            AIM.deaf = (AIM.deaf or 0) + 1
+        else
+            AIM.deaf = 0
+        end
+        if AIM.deaf and AIM.deaf > 45 then
+            gate("locked", "the cursor is not following our moves - the game is "
+                .. "holding it. Try Cursor output = relative, and run SSA.debug()")
+        end
+    end
+
     AIM.sx, AIM.sy = sx, sy
     AIM.moved = AIM.moved + 1
     return true
@@ -675,6 +759,8 @@ end
 -- ===========================================================================
 -- Immediate mode: UI.AddTab's callback runs every frame, so the widgets are
 -- declared each frame and their values live under their ids.
+
+local SSA = {}
 
 local STATUS = {
     parts = 0, live = 0, eta = -1, target = "none",
@@ -788,8 +874,14 @@ local function build_tab(tab)
     end
     st:Button("Rescan workspace", function()
         TRACK.last_scan = -1e9
-        log("rescan queued")
+        TRACK.focus = nil
+        TRACK.votes = {}
+        log("rescan queued, focus cleared")
     end)
+    st:Button("Dump diagnostics to console", function()
+        pcall(SSA.debug, 15)
+    end)
+    st:Tip("Run this during a song and send the output")
 
     local det = tab:Section("Detection", "Right")
     det:Text("A note is any part flying at the camera.")
@@ -828,7 +920,6 @@ end
 -- 8. loop
 -- ===========================================================================
 
-local SSA = {}
 local running = true
 local conn = nil
 
@@ -955,6 +1046,78 @@ function SSA.mode(name)
     end
     log("no mode '%s' (legit, semi, blatant)", tostring(name))
     return false
+end
+
+-- Everything the guessing has been standing in for. Run it during a song
+-- and paste the output: it names the objects that are actually moving, so
+-- the notes can be matched by name instead of inferred from physics.
+function SSA.debug(n)
+    n = tonumber(n) or 15
+    local name, ver = "?", "?"
+    if type(identifyexecutor) == "function" then
+        pcall(function() name, ver = identifyexecutor() end)
+    end
+    local vp = viewport()
+    log("---- ss autoplay diagnostics ----")
+    log("executor %s %s   place %s", tostring(name), tostring(ver),
+        type(getgamename) == "function" and tostring(getgamename()) or "?")
+    log("viewport %s   output %s   focused %s",
+        vp and (math.floor(vp.X) .. "x" .. math.floor(vp.Y)) or "?",
+        STATUS.out, tostring(STATUS.focus))
+
+    -- Does the cursor actually respond? If the game locks the mouse during
+    -- play, absolute moves go nowhere and no amount of aiming will land.
+    local bx, by = AIM.real()
+    if bx then
+        log("mouse now %d,%d", bx, by)
+        if HAS_MOVE_ABS and vp then
+            local tx = math.floor(vp.X * 0.5) + 60
+            local ty = math.floor(vp.Y * 0.5)
+            pcall(mousemoveabs, tx, ty)
+            if type(task) == "table" and type(task.wait) == "function" then
+                pcall(task.wait)
+            end
+            local ax, ay = AIM.real()
+            if ax then
+                local moved = math.abs(ax - bx) + math.abs(ay - by)
+                log("after a test move to %d,%d the cursor reads %d,%d (delta %d)",
+                    tx, ty, ax, ay, moved)
+                if moved < 4 then
+                    log("THE CURSOR DID NOT MOVE. The game is holding it - absolute")
+                    log("aiming cannot work here, switch Cursor output to relative.")
+                end
+            end
+        end
+    else
+        log("mouse position unreadable (no Player:GetMouse)")
+    end
+
+    log("parts tracked %d   approaching %d   narrowed %s",
+        #TRACK.parts, #TRACK.live, tostring(STATUS.narrowed))
+    if TRACK.focus then
+        local nm = "?"
+        pcall(function() nm = TRACK.focus:GetFullName() end)
+        log("focused container: %s", nm)
+    end
+
+    log("-- biggest movers this sweep (speed, closing, dist, eta) --")
+    local m = TRACK.movers
+    if #m == 0 then
+        log("nothing is moving. Either the sweep is not reaching the notes")
+        log("(raise scan depth) or no song is playing.")
+    end
+    for i = 1, math.min(n, #m) do
+        local e = m[i]
+        local full, cls = "?", "?"
+        pcall(function() full = e.inst:GetFullName(); cls = e.inst.ClassName end)
+        local eta = -1
+        if e.closing > 0 then eta = (e.d - CFG.hit_dist) / e.closing end
+        log("%2d  %7.1f  %7.1f  %7.1f  %6s  %s [%s]",
+            i, e.speed, e.closing, e.d,
+            eta >= 0 and string.format("%.2fs", eta) or "-", full, cls)
+    end
+    log("-- end --")
+    return #m
 end
 
 function SSA.rescan()
